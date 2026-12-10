@@ -1,10 +1,11 @@
-// Wattage: menu bar app. Shows power draw, switches graphics mode, and can hold average draw down.
+// Wattage: menu bar app. Shows power draw, and keeps separate settings for battery and power adapter.
 //
-// Graphics mode needs root, so a sudoers rule (installed once, with a password) allows exactly
-// two commands: pmset -a gpuswitch 0 and pmset -a gpuswitch 2. This app never runs as root.
+// Graphics mode and Low Power Mode are macOS settings, stored by macOS for each power source.
+// Changing them needs root, so a sudoers rule (installed once, with a password) allows exactly
+// the eight pmset commands in kRule. This app never runs as root.
 //
 // The average limit is SOFT. macOS offers no CPU power cap on Intel Macs, so while the one-minute
-// average is over the limit, this slows the busiest app by lowering its throughput tier.
+// average is over the limit, this slows the busiest app by running it in background mode.
 #import <Cocoa/Cocoa.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
@@ -17,12 +18,10 @@ enum { LIMIT_MIN = 10, LIMIT_OFF = 41, SAMPLES = 12, SAMPLE_S = 5, SETTLE_S = 30
 
 static double watts(const char *key) { double v; return smc_read(key, &v) ? v : 0; }
 
-static int graphicsPolicy(void) { // 0 = Intel only, 2 = automatic, -1 = unknown
+static BOOL twoGPUs(void) {
     io_service_t s = IOServiceGetMatchingService(0, IOServiceMatching("AppleMuxControl"));
-    if (!s) return -1;
-    id v = CFBridgingRelease(IORegistryEntryCreateCFProperty(s, CFSTR("policy"), NULL, 0));
-    IOObjectRelease(s);
-    return [v isKindOfClass:NSNumber.class] ? [v intValue] : -1;
+    if (s) IOObjectRelease(s);
+    return s != 0;
 }
 static NSString *activeGraphics(void) {
     io_service_t s = IOServiceGetMatchingService(0, IOServiceMatching("AppleMuxControl"));
@@ -35,6 +34,10 @@ static BOOL onBattery(void) {
     id info = CFBridgingRelease(IOPSCopyPowerSourcesInfo());
     return info && [(__bridge NSString *)IOPSGetProvidingPowerSourceType((__bridge CFTypeRef)info) isEqual:@kIOPMBatteryPowerKey];
 }
+// The two power sources. Also the suffix of each one's preference keys.
+static NSString *const kBattery = @"battery", *const kAdapter = @"adapter";
+static NSString *powerSource(void) { return onBattery() ? kBattery : kAdapter; }
+
 static BOOL externalDisplay(void) {
     CGDirectDisplayID ids[16];
     uint32_t n = 0;
@@ -49,7 +52,11 @@ static BOOL externalDisplay(void) {
 @implementation App {
     NSStatusItem *_item;
     NSMenu *_menu, *_never;
-    NSMenuItem *_intel, *_automatic, *_battery, *_front, *_login;
+    NSMenuItem *_login;
+    NSSegmentedControl *_source;           // whose settings the menu shows
+    NSButton *_intel, *_lowPower, *_front; // _intel and _lowPower are nil if this Mac lacks the setting
+    NSDictionary<NSString *, NSDictionary *> *_pm; // power source -> macOS's power settings
+    NSString *_lastSource;
     NSTextField *_now, *_avg, *_cpu, *_amd, *_rest, *_screen, *_limitText, *_status;
     NSSlider *_slider;
     NSTimer *_timer;
@@ -73,11 +80,11 @@ static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults;
         [NSApp terminate:nil];
         return;
     }
-    [prefs() registerDefaults:@{ @"limit": @(LIMIT_OFF), @"batteryOnly": @YES, @"includeFront": @NO }];
+    [prefs() registerDefaults:@{ @"limit.battery": @(LIMIT_OFF), @"limit.adapter": @(LIMIT_OFF) }];
     _queue = dispatch_queue_create("local.wattage.policy", DISPATCH_QUEUE_SERIAL);
     _order = [NSMutableArray new];
     _slowed = [NSMutableDictionary new];
-    [self setTier:0 pids:[prefs() arrayForKey:@"slowedPids"]]; // left over from a crash
+    [self setSlow:NO pids:[prefs() arrayForKey:@"slowedPids"]]; // left over from a crash
     [prefs() removeObjectForKey:@"slowedPids"];
 
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
@@ -86,6 +93,7 @@ static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults;
     img.template = YES;
     _item.button.image = img;
     _item.button.imagePosition = NSImageLeft;
+    _pm = [App powerSettings];
     [self buildMenu];
     _item.menu = _menu;
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(appActivated)
@@ -119,6 +127,12 @@ static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults;
     i.target = self;
     return i;
 }
+- (NSButton *)check:(NSString *)title action:(SEL)a in:(NSView *)v y:(CGFloat)y {
+    NSButton *b = [NSButton checkboxWithTitle:title target:self action:a];
+    b.frame = NSMakeRect(PAD - 2, y, W - 2 * PAD, 20);
+    [v addSubview:b];
+    return b;
+}
 - (void)addView:(NSView *)v {
     NSMenuItem *i = [NSMenuItem new];
     i.view = v;
@@ -128,9 +142,9 @@ static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults;
 - (void)buildMenu {
     _menu = [NSMenu new];
     _menu.delegate = self;
-    BOOL twoGPUs = graphicsPolicy() >= 0; // without a graphics switcher there is nothing to switch
-    NSArray *names = @[ @"Now", @"1-minute average", @"CPU", @"Everything else", @"AMD GPU", @"Screen runs on" ];
-    if (!twoGPUs) names = [names subarrayWithRange:NSMakeRange(0, 4)];
+    BOOL gpus = twoGPUs();
+    NSArray *names = gpus ? @[ @"Now", @"1-minute average", @"CPU", @"AMD GPU", @"Everything else", @"Screen runs on" ]
+                          : @[ @"Now", @"1-minute average", @"CPU", @"Everything else" ];
     CGFloat h = names.count * 21 + 8;
     NSView *stats = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, W, h)];
     NSMutableArray<NSTextField *> *f = [NSMutableArray new];
@@ -139,34 +153,38 @@ static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults;
         [self label:names[i] in:stats y:y right:NO];
         [f addObject:[self label:@"–" in:stats y:y right:YES]];
     }
-    _now = f[0]; _avg = f[1]; _cpu = f[2]; _rest = f[3];
-    if (twoGPUs) { _amd = f[4]; _screen = f[5]; }
+    _now = f[0]; _avg = f[1]; _cpu = f[2]; _rest = f[gpus ? 4 : 3];
+    if (gpus) { _amd = f[3]; _screen = f[5]; }
     [self addView:stats];
     [_menu addItem:NSMenuItem.separatorItem];
 
-    if (twoGPUs) {
-        [_menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Graphics"]];
-        _intel = [self add:@"Intel Only" action:@selector(pickIntel) to:_menu];
-        _automatic = [self add:@"Automatic" action:@selector(pickAutomatic) to:_menu];
-        [_menu addItem:NSMenuItem.separatorItem];
-    }
-
-    NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, W, 76)];
-    [self label:@"Average limit" in:box y:53 right:NO];
-    _limitText = [self label:@"" in:box y:53 right:YES];
-    _slider = [NSSlider sliderWithValue:[prefs() integerForKey:@"limit"] minValue:LIMIT_MIN maxValue:LIMIT_OFF
-                                 target:self action:@selector(slid)];
-    _slider.frame = NSMakeRect(PAD, 27, W - 2 * PAD, 22);
+    BOOL lowPower = _pm[kAdapter][@"lowpowermode"] != nil;
+    CGFloat y = 124 + 24 * (1 + gpus + lowPower);
+    NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, W, y)];
+    _source = [NSSegmentedControl segmentedControlWithLabels:@[ @"Battery", @"Power Adapter" ]
+                                                trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(refresh)];
+    _source.segmentDistribution = NSSegmentDistributionFillEqually;
+    _source.frame = NSMakeRect(PAD, y -= 32, W - 2 * PAD, 24);
+    _source.accessibilityLabel = @"Settings for";
+    [box addSubview:_source];
+    [self label:@"Average limit" in:box y:y -= 28 right:NO];
+    _limitText = [self label:@"" in:box y:y right:YES];
+    _slider = [NSSlider sliderWithValue:LIMIT_OFF minValue:LIMIT_MIN maxValue:LIMIT_OFF target:self action:@selector(slid)];
+    _slider.frame = NSMakeRect(PAD, y -= 26, W - 2 * PAD, 22);
     _slider.accessibilityLabel = @"Average power limit";
     [box addSubview:_slider];
-    _status = [self label:@"" in:box y:5 right:NO];
-    _status.frame = NSMakeRect(PAD, 5, W - 2 * PAD, 16);
+    _status = [self label:@"" in:box y:y -= 22 right:NO];
+    _status.frame = NSMakeRect(PAD, y, W - 2 * PAD, 16);
     _status.font = [NSFont systemFontOfSize:11];
     _status.textColor = NSColor.secondaryLabelColor;
     _status.lineBreakMode = NSLineBreakByTruncatingTail;
+    y -= 6;
+    _front = [self check:@"Also slow the app in use" action:@selector(toggleFront) in:box y:y -= 24];
+    if (lowPower) _lowPower = [self check:@"Low Power Mode" action:@selector(toggleLowPower) in:box y:y -= 24];
+    if (gpus) _intel = [self check:@"Intel graphics only" action:@selector(toggleIntel) in:box y:y -= 24];
     [self addView:box];
-    _battery = [self add:@"Limit Only on Battery" action:@selector(toggleBattery) to:_menu];
-    _front = [self add:@"Also Slow the App in Use" action:@selector(toggleFront) to:_menu];
+    [_menu addItem:NSMenuItem.separatorItem];
+
     _never = [NSMenu new];
     [_menu addItemWithTitle:@"Never Slow" action:nil keyEquivalent:@""].submenu = _never;
     [_menu addItem:NSMenuItem.separatorItem];
@@ -177,6 +195,8 @@ static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults;
 
 - (void)menuWillOpen:(NSMenu *)m {
     _menuOpen = YES;
+    _pm = [App powerSettings];
+    _source.selectedSegment = onBattery() ? 0 : 1;
     [_never removeAllItems];
     NSArray *apps = [[self regularApps] sortedArrayUsingDescriptors:@[ [NSSortDescriptor sortDescriptorWithKey:@"localizedName" ascending:YES] ]];
     for (NSRunningApplication *a in apps) {
@@ -231,28 +251,29 @@ static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults;
     _amd.stringValue = [NSString stringWithFormat:@"%.1f W", amd];
     _rest.stringValue = [NSString stringWithFormat:@"%.1f W", MAX(0, total - cpu - amd)];
     _screen.stringValue = activeGraphics();
-    int policy = graphicsPolicy();
-    _intel.state = policy == 0;
-    _automatic.state = policy == 2;
-    _battery.state = [prefs() boolForKey:@"batteryOnly"];
-    _front.state = [prefs() boolForKey:@"includeFront"];
     _login.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled;
 
-    NSInteger limit = [prefs() integerForKey:@"limit"];
+    NSString *src = [self editing];
+    _front.state = [self slowsFront:src];
+    _lowPower.state = [_pm[src][@"lowpowermode"] isEqual:@"1"];
+    _intel.state = [_pm[src][@"gpuswitch"] isEqual:@"0"];
+    NSInteger limit = [self limit:src];
+    if (_slider.integerValue != limit) _slider.integerValue = limit;
     _limitText.stringValue = limit >= LIMIT_OFF ? @"Off" : [NSString stringWithFormat:@"%ld W", limit];
     NSMutableArray *names = [NSMutableArray new];
     for (NSString *p in _order) [names addObject:p.lastPathComponent.stringByDeletingPathExtension];
     _status.stringValue = limit >= LIMIT_OFF ? @"Drag left to hold average draw down."
-        : ![self limiting] ? @"Paused while plugged in."
+        : ![src isEqual:powerSource()] ? ([src isEqual:kBattery] ? @"Used on battery." : @"Used when plugged in.")
         : names.count ? [@"Slowing " stringByAppendingString:[names componentsJoinedByString:@", "]]
         : [self averageOf:SAMPLES] > limit ? @"Over the limit, looking for an app to slow." : @"Under the limit.";
 }
 
 #pragma mark Average limit
 
-- (BOOL)limiting {
-    return [prefs() integerForKey:@"limit"] < LIMIT_OFF && (![prefs() boolForKey:@"batteryOnly"] || onBattery());
-}
+- (NSString *)editing { return _source.selectedSegment == 0 ? kBattery : kAdapter; }
+- (NSInteger)limit:(NSString *)src { return [prefs() integerForKey:[@"limit." stringByAppendingString:src]]; }
+- (BOOL)slowsFront:(NSString *)src { return [prefs() boolForKey:[@"front." stringByAppendingString:src]]; }
+
 - (NSArray<NSRunningApplication *> *)regularApps {
     return [NSWorkspace.sharedWorkspace.runningApplications filteredArrayUsingPredicate:
         [NSPredicate predicateWithBlock:^BOOL(NSRunningApplication *a, NSDictionary *b) {
@@ -275,8 +296,14 @@ static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults;
 }
 
 - (void)limitTick:(NSTimeInterval)now {
-    if (![self limiting]) { [self releaseAll]; _cpuTime = nil; return; }
-    NSInteger limit = [prefs() integerForKey:@"limit"];
+    NSString *src = powerSource();
+    NSInteger limit = [self limit:src];
+    if (![src isEqual:_lastSource]) { // plugged in or unplugged: start over
+        [self releaseAll];
+        _cpuTime = nil;
+        _lastSource = src;
+    }
+    if (limit >= LIMIT_OFF) { [self releaseAll]; _cpuTime = nil; return; }
     double avg = [self averageOf:SAMPLES];
     if (avg <= limit && !_order.count) { _cpuTime = nil; return; } // nothing to do, so don't scan
 
@@ -307,7 +334,7 @@ static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults;
     NSMutableSet<NSString *> *allowed = [NSMutableSet new];
     for (NSRunningApplication *a in apps) {
         NSString *app = a.bundleURL.path;
-        if (a.active && ![prefs() boolForKey:@"includeFront"]) continue;
+        if (a.active && ![self slowsFront:src]) continue;
         if ([[prefs() arrayForKey:@"neverSlow"] containsObject:a.bundleIdentifier ?: @""]) continue;
         if ([pids[app] intersectsSet:busy]) continue;
         [allowed addObject:app];
@@ -337,7 +364,7 @@ static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults;
 }
 
 - (void)appActivated {
-    if ([prefs() boolForKey:@"includeFront"]) return;
+    if ([self slowsFront:powerSource()]) return;
     for (NSRunningApplication *a in [self regularApps])
         if (a.active && _slowed[a.bundleURL.path]) [self release:a.bundleURL.path];
 }
@@ -345,12 +372,12 @@ static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults;
 - (void)slow:(NSString *)app pids:(NSSet *)pids {
     if (!_slowed[app]) { _slowed[app] = [NSMutableSet new]; [_order addObject:app]; NSLog(@"slowing %@", app); }
     [_slowed[app] unionSet:pids];
-    [self setTier:5 pids:pids.allObjects];
+    [self setSlow:YES pids:pids.allObjects];
     [self saveSlowed];
 }
 - (void)release:(NSString *)app {
     NSLog(@"releasing %@", app);
-    [self setTier:0 pids:_slowed[app].allObjects];
+    [self setSlow:NO pids:_slowed[app].allObjects];
     [_slowed removeObjectForKey:app];
     [_order removeObject:app];
     [self saveSlowed];
@@ -363,11 +390,12 @@ static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults;
     else [prefs() removeObjectForKey:@"slowedPids"];
 }
 
-// Tier 5 runs a process as economically as macOS allows; tier 0 is full speed.
-- (void)setTier:(int)tier pids:(NSArray *)pids {
+// Slowed processes run in macOS's background mode, at its most economical tier. How much that slows
+// them is up to macOS: 30 to 70% in testing. It lowers their speed, not always their CPU percentage.
+- (void)setSlow:(BOOL)slow pids:(NSArray *)pids {
     if (!pids.count) return;
-    NSMutableArray *args = [@[ @"-c", @"t=$1; shift; for p; do /usr/sbin/taskpolicy -t $t -l $t -p $p; done", @"sh",
-                              [NSString stringWithFormat:@"%d", tier] ] mutableCopy];
+    NSMutableArray *args = [@[ @"-c", @"f=$1; t=$2; shift 2; for p; do /usr/sbin/taskpolicy $f -t $t -l $t -p $p; done", @"sh",
+                              slow ? @"-b" : @"-B", slow ? @"5" : @"0" ] mutableCopy];
     for (NSNumber *p in pids) [args addObject:[NSString stringWithFormat:@"%d", [p intValue]]];
     dispatch_async(_queue, ^{ [App run:@"/bin/sh" args:args]; });
 }
@@ -382,14 +410,54 @@ static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults;
     return t.terminationStatus;
 }
 
-#pragma mark Graphics
+#pragma mark macOS power settings
 
-- (void)pickIntel { dispatch_async(dispatch_get_main_queue(), ^{ [self setGraphics:0]; }); }
-- (void)pickAutomatic { dispatch_async(dispatch_get_main_queue(), ^{ [self setGraphics:2]; }); }
+// pmset -g custom, as power source -> setting -> value
++ (NSDictionary *)powerSettings {
+    NSTask *t = [NSTask new];
+    NSPipe *pipe = [NSPipe pipe];
+    t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/pmset"];
+    t.arguments = @[ @"-g", @"custom" ];
+    t.standardOutput = pipe;
+    t.standardError = NSFileHandle.fileHandleWithNullDevice;
+    if (![t launchAndReturnError:nil]) return @{};
+    NSData *data = [pipe.fileHandleForReading readDataToEndOfFile];
+    [t waitUntilExit];
+    NSMutableDictionary *out = [NSMutableDictionary new], *section = nil;
+    for (NSString *line in [[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] componentsSeparatedByString:@"\n"]) {
+        NSString *src = [line hasPrefix:@"Battery Power"] ? kBattery : [line hasPrefix:@"AC Power"] ? kAdapter : nil;
+        if (src) { out[src] = section = [NSMutableDictionary new]; continue; }
+        NSArray *w = [[line componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceCharacterSet]
+                        filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length > 0"]];
+        if (w.count >= 2) section[w[0]] = w[1];
+    }
+    return out;
+}
 
-- (void)setGraphics:(int)mode {
-    if (graphicsPolicy() == mode) return;
-    if (mode == 0 && externalDisplay()) {
+- (void)setPower:(NSString *)key to:(int)value {
+    NSString *flag = [[self editing] isEqual:kBattery] ? @"-b" : @"-c";
+    NSArray *cmd = @[ @"-n", @"/usr/bin/pmset", flag, key, [NSString stringWithFormat:@"%d", value] ];
+    if ([App run:@"/usr/bin/sudo" args:cmd] == 0) {
+        _pm = [App powerSettings];
+        [self refresh];
+        return;
+    }
+    [_menu cancelTracking]; // the password dialog can't come up while a menu is open
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([self installRule] && [App run:@"/usr/bin/sudo" args:cmd] != 0)
+            [self alert:@"Couldn’t change the setting" text:@"macOS didn’t accept the change."];
+        self->_pm = [App powerSettings];
+        [self refresh];
+    });
+}
+
+- (void)toggleLowPower { [self setPower:@"lowpowermode" to:_lowPower.state == NSControlStateValueOn]; }
+- (void)toggleIntel {
+    if (_intel.state != NSControlStateValueOn) { [self setPower:@"gpuswitch" to:2]; return; }
+    if (!externalDisplay()) { [self setPower:@"gpuswitch" to:0]; return; }
+    NSInteger segment = _source.selectedSegment;
+    [_menu cancelTracking];
+    dispatch_async(dispatch_get_main_queue(), ^{
         NSAlert *a = [NSAlert new];
         a.messageText = @"Use Intel graphics only?";
         a.informativeText = @"External displays need the AMD GPU and may go dark.";
@@ -397,39 +465,38 @@ static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults;
         [a addButtonWithTitle:@"Use Intel Only"];
         [NSApp activateIgnoringOtherApps:YES];
         if ([a runModal] != NSAlertSecondButtonReturn) return;
-    }
-    NSArray *cmd = @[ @"-n", @"/usr/bin/pmset", @"-a", @"gpuswitch", [NSString stringWithFormat:@"%d", mode] ];
-    if ([App run:@"/usr/bin/sudo" args:cmd] == 0) return;
-    if ([self installRule] && [App run:@"/usr/bin/sudo" args:cmd] != 0)
-        [self alert:@"Couldn’t change graphics mode" text:@"macOS didn’t accept the change."];
+        self->_source.selectedSegment = segment;
+        [self setPower:@"gpuswitch" to:0];
+    });
 }
+
+static NSString *const kRule = @"NOPASSWD: "
+    @"/usr/bin/pmset -b gpuswitch 0, /usr/bin/pmset -b gpuswitch 2, /usr/bin/pmset -c gpuswitch 0, /usr/bin/pmset -c gpuswitch 2, "
+    @"/usr/bin/pmset -b lowpowermode 0, /usr/bin/pmset -b lowpowermode 1, /usr/bin/pmset -c lowpowermode 0, /usr/bin/pmset -c lowpowermode 1";
 
 // The rule is checked under a name sudo ignores (it contains a dot) before it goes live.
 - (BOOL)installRule {
     [NSApp activateIgnoringOtherApps:YES];
     NSString *src = [NSString stringWithFormat:
         @"do shell script \"t=/etc/sudoers.d/wattage.new; /bin/mkdir -p /etc/sudoers.d && "
-        @"echo '#%d ALL=(root) NOPASSWD: /usr/bin/pmset -a gpuswitch 0, /usr/bin/pmset -a gpuswitch 2' > $t && "
+        @"echo '#%d ALL=(root) %@' > $t && "
         @"/usr/sbin/chown root:wheel $t && /bin/chmod 0440 $t && /usr/sbin/visudo -cf $t && "
         @"/bin/mv -f $t /etc/sudoers.d/wattage || { /bin/rm -f $t; exit 1; }\" "
-        @"with prompt \"Wattage needs permission once to switch graphics.\" with administrator privileges", getuid()];
+        @"with prompt \"Wattage needs permission once to change power settings.\" with administrator privileges", getuid(), kRule];
     NSDictionary *err;
     if ([[[NSAppleScript alloc] initWithSource:src] executeAndReturnError:&err]) return YES;
     if ([err[NSAppleScriptErrorNumber] intValue] != -128) // -128 = cancelled
-        [self alert:@"Couldn’t set up graphics switching" text:err[NSAppleScriptErrorMessage]];
+        [self alert:@"Couldn’t set up power settings" text:err[NSAppleScriptErrorMessage]];
     return NO;
 }
 
 #pragma mark Actions
 
 - (void)slid {
-    NSInteger v = lround(_slider.doubleValue);
-    if (v != [prefs() integerForKey:@"limit"]) [prefs() setInteger:v forKey:@"limit"];
+    [prefs() setInteger:lround(_slider.doubleValue) forKey:[@"limit." stringByAppendingString:[self editing]]];
     [self refresh];
 }
-- (void)flip:(NSString *)key { [prefs() setBool:![prefs() boolForKey:key] forKey:key]; }
-- (void)toggleBattery { [self flip:@"batteryOnly"]; }
-- (void)toggleFront { [self flip:@"includeFront"]; }
+- (void)toggleFront { [prefs() setBool:_front.state == NSControlStateValueOn forKey:[@"front." stringByAppendingString:[self editing]]]; }
 - (void)toggleNever:(NSMenuItem *)i {
     NSMutableArray *list = [[prefs() arrayForKey:@"neverSlow"] mutableCopy] ?: [NSMutableArray new];
     if ([list containsObject:i.representedObject]) [list removeObject:i.representedObject];

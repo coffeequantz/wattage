@@ -4,13 +4,14 @@ A menu bar app that shows how much power your Intel MacBook Pro is drawing, and 
 
 On Macs with two graphics chips, a single app can keep the AMD GPU running all day. Activity Monitor's CPU list won't show it, because the app itself is barely working. On the 16-inch MacBook Pro this was written for, one idle chat app was costing **9 to 13 W**. Quitting it took the Mac from about 33 W to 18 W on battery.
 
-> **Beta.** So far this has only been tested on one Mac: a 16-inch 2019 MacBook Pro (MacBookPro16,1) running macOS 26. The password step for graphics switching hasn’t been tested end to end yet. Reports from other models are welcome.
+> **Beta.** So far this has only been tested on one Mac: a 16-inch 2019 MacBook Pro (MacBookPro16,1) running macOS 26. The password step for changing graphics or Low Power Mode hasn’t been tested end to end yet. Reports from other models are welcome.
 
 ## What it does
 
 - **Shows live power draw** in the menu bar, with a one-minute average and a split between CPU, AMD GPU and everything else.
-- **Switches graphics mode.** *Intel Only* stops apps from turning on the AMD GPU. *Automatic* is the macOS default.
+- **Keeps the AMD GPU off.** *Intel graphics only* stops apps from turning it on.
 - **Holds average draw down.** Set a target from 10 to 40 W. While you're over it, Wattage slows the busiest app, and restores it once there's room.
+- **Keeps separate settings for battery and power adapter,** including Low Power Mode, and switches between them by itself. For example, go for battery life when unplugged, and full speed without overheating when plugged in.
 
 Wattage itself uses almost no power.
 
@@ -34,24 +35,26 @@ This builds Wattage, replaces any existing `/Applications/Wattage.app`, and open
 
 ## Before you use it
 
-**External displays need the AMD GPU.** They may go dark in *Intel Only*. Switch back to *Automatic* before plugging one in. The mode applies on battery and AC power, and stays set after you quit Wattage or restart. If you ever need to reset it by hand:
+**External displays need the AMD GPU.** They may go dark with *Intel graphics only* turned on, so turn it off before plugging one in. macOS stores this setting and Low Power Mode itself, so they stay set after you quit Wattage or restart. If you ever need to reset it by hand:
 
 ```sh
 sudo pmset -a gpuswitch 2
 ```
 
-**Switching graphics needs an admin password once.** macOS only lets root change this setting, so Wattage installs a rule at `/etc/sudoers.d/wattage`. It lets your user run exactly these two commands without a password:
+**Changing graphics or Low Power Mode needs an admin password once.** macOS only lets root change these, so Wattage installs a rule at `/etc/sudoers.d/wattage`. It lets your user run exactly these commands without a password, where `-b` is battery and `-c` is power adapter:
 
 ```
-/usr/bin/pmset -a gpuswitch 0
-/usr/bin/pmset -a gpuswitch 2
+/usr/bin/pmset -b gpuswitch 0          /usr/bin/pmset -c gpuswitch 0
+/usr/bin/pmset -b gpuswitch 2          /usr/bin/pmset -c gpuswitch 2
+/usr/bin/pmset -b lowpowermode 0       /usr/bin/pmset -c lowpowermode 0
+/usr/bin/pmset -b lowpowermode 1       /usr/bin/pmset -c lowpowermode 1
 ```
 
-The app never runs as root. Nothing is installed unless you switch graphics mode.
+The app never runs as root. The rule is only installed when you first change one of these settings.
 
-**The average limit is a target, not a cap.** macOS gives apps no way to cap CPU power on Intel Macs, and Wattage can't slow macOS itself. By default it:
+**The average limit is a target, not a cap.** macOS gives apps no way to cap CPU power on Intel Macs, so Wattage runs busy apps in macOS's background mode instead. They ran 30 to 70% slower in testing, which may only save a few watts. It can't slow macOS itself. By default it:
 
-- works only on battery,
+- is off until you set it,
 - leaves the app you're using alone, and
 - tries to skip apps that are in a call or playing media. This isn't guaranteed, so add anything that must stay responsive to *Never Slow*.
 
@@ -60,8 +63,9 @@ The app never runs as root. Nothing is installed unless you switch graphics mode
 | | |
 |---|---|
 | Power readings | The Mac's own SMC sensors (`PSTR`, `PC0R`, `PG0R`), which any user can read |
-| Graphics mode | `pmset -a gpuswitch`, where 0 is Intel only and 2 is automatic |
-| Slowing an app | `taskpolicy -t 5 -l 5`, undone with `taskpolicy -t 0 -l 0` |
+| Graphics mode | `pmset gpuswitch`, where 0 is Intel only and 2 is automatic |
+| Low Power Mode | `pmset lowpowermode` |
+| Slowing an app | `taskpolicy -b -t 5 -l 5`, undone with `taskpolicy -B -t 0 -l 0` |
 
 If Wattage crashes while an app is slowed, it restores that app the next time it opens. Restarting the app works too.
 
@@ -79,7 +83,7 @@ Component watts are measured. Watts per app are estimates based on CPU time.
 
 ## Uninstall
 
-Switch to *Automatic* and quit Wattage, then:
+Turn off *Intel graphics only* for both power sources and quit Wattage, then:
 
 ```sh
 make uninstall
