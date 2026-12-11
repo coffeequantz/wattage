@@ -4,11 +4,11 @@ A menu bar app that shows how much power your Intel MacBook Pro is drawing, and 
 
 On Macs with two graphics chips, a single app can keep the AMD GPU running all day. Activity Monitor's CPU list won't show it, because the app itself is barely working. On the 16-inch MacBook Pro this was written for, one idle chat app was costing **9 to 13 W**. Quitting it took the Mac from about 33 W to 18 W on battery.
 
-> **Beta.** So far this has only been tested on one Mac: a 16-inch 2019 MacBook Pro (MacBookPro16,1) running macOS 26. The password step for changing graphics or Low Power Mode hasn’t been tested end to end yet. Reports from other models are welcome.
+> **Beta.** So far this has only been tested on one Mac: a 16-inch 2019 MacBook Pro (MacBookPro16,1) running macOS 26. Reports from other models are welcome.
 
 ## What it does
 
-- **Shows live power draw** in the menu bar, with a one-minute average and a split between CPU, AMD GPU and everything else.
+- **Shows live power draw** in the menu bar, with a one-minute average and a split between CPU, AMD GPU and everything else. On battery, it also shows the time left.
 - **Keeps the AMD GPU off.** *Intel graphics only* stops apps from turning it on.
 - **Holds average draw down.** Set a target from 10 to 40 W. While you're over it, Wattage slows the busiest app, and restores it once there's room.
 - **Keeps separate settings for battery and power adapter,** including Low Power Mode, and switches between them by itself. For example, go for battery life when unplugged, and full speed without overheating when plugged in.

@@ -38,6 +38,13 @@ static BOOL onBattery(void) {
 static NSString *const kBattery = @"battery", *const kAdapter = @"adapter";
 static NSString *powerSource(void) { return onBattery() ? kBattery : kAdapter; }
 
+// macOS's own battery estimate, "3h 10min". It has none for a minute or two after unplugging.
+static NSString *timeText(CFTimeInterval s) {
+    if (s < 0) return @"Estimating…";
+    long min = lround(s / 60);
+    return min < 60 ? [NSString stringWithFormat:@"%ldmin", min] : [NSString stringWithFormat:@"%ldh %ldmin", min / 60, min % 60];
+}
+
 static BOOL externalDisplay(void) {
     CGDirectDisplayID ids[16];
     uint32_t n = 0;
@@ -57,10 +64,10 @@ static BOOL externalDisplay(void) {
     NSButton *_intel, *_lowPower, *_front; // _intel and _lowPower are nil if this Mac lacks the setting
     NSDictionary<NSString *, NSDictionary *> *_pm; // power source -> macOS's power settings
     NSString *_lastSource;
-    NSTextField *_now, *_avg, *_cpu, *_amd, *_rest, *_screen, *_limitText, *_status;
+    NSTextField *_power, *_timeLeft, *_now, *_avg, *_cpu, *_amd, *_rest, *_screen, *_limitText, *_status;
     NSSlider *_slider;
     NSTimer *_timer;
-    BOOL _menuOpen;
+    BOOL _menuOpen, _asking;
     double _samples[SAMPLES];
     int _count;
     NSTimeInterval _lastSample, _lastChange;
@@ -143,18 +150,19 @@ static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults;
     _menu = [NSMenu new];
     _menu.delegate = self;
     BOOL gpus = twoGPUs();
-    NSArray *names = gpus ? @[ @"Now", @"1-minute average", @"CPU", @"AMD GPU", @"Everything else", @"Screen runs on" ]
-                          : @[ @"Now", @"1-minute average", @"CPU", @"Everything else" ];
+    NSArray *names = gpus ? @[ @"", @"Now", @"1-minute average", @"CPU", @"AMD GPU", @"Everything else", @"Screen runs on" ]
+                          : @[ @"", @"Now", @"1-minute average", @"CPU", @"Everything else" ];
     CGFloat h = names.count * 21 + 8;
     NSView *stats = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, W, h)];
     NSMutableArray<NSTextField *> *f = [NSMutableArray new];
     for (NSUInteger i = 0; i < names.count; i++) {
         CGFloat y = h - 4 - 21 * (CGFloat)(i + 1) + 1;
-        [self label:names[i] in:stats y:y right:NO];
+        NSTextField *l = [self label:names[i] in:stats y:y right:NO];
+        if (i == 0) { _power = l; l.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold]; }
         [f addObject:[self label:@"–" in:stats y:y right:YES]];
     }
-    _now = f[0]; _avg = f[1]; _cpu = f[2]; _rest = f[gpus ? 4 : 3];
-    if (gpus) { _amd = f[3]; _screen = f[5]; }
+    _timeLeft = f[0]; _now = f[1]; _avg = f[2]; _cpu = f[3]; _rest = f[gpus ? 5 : 4];
+    if (gpus) { _amd = f[4]; _screen = f[6]; }
     [self addView:stats];
     [_menu addItem:NSMenuItem.separatorItem];
 
@@ -245,6 +253,9 @@ static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults;
 
 - (void)refresh {
     double total = watts("PSTR"), cpu = watts("PC0R"), amd = watts("PG0R");
+    BOOL battery = onBattery();
+    _power.stringValue = battery ? @"Battery" : @"Power Adapter";
+    _timeLeft.stringValue = battery ? timeText(IOPSGetTimeRemainingEstimate()) : @"";
     _now.stringValue = [NSString stringWithFormat:@"%.1f W", total];
     _avg.stringValue = [NSString stringWithFormat:@"%.1f W", [self averageOf:SAMPLES]];
     _cpu.stringValue = [NSString stringWithFormat:@"%.1f W", cpu];
@@ -442,22 +453,30 @@ static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults;
         [self refresh];
         return;
     }
-    [_menu cancelTracking]; // the password dialog can't come up while a menu is open
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if ([self installRule] && [App run:@"/usr/bin/sudo" args:cmd] != 0)
-            [self alert:@"Couldn’t change the setting" text:@"macOS didn’t accept the change."];
-        self->_pm = [App powerSettings];
-        [self refresh];
-    });
+    [self afterMenu:^{
+        [self installRule:^{
+            if ([App run:@"/usr/bin/sudo" args:cmd] != 0)
+                [self alert:@"Couldn’t change the setting" text:@"macOS didn’t accept the change."];
+            self->_pm = [App powerSettings];
+            [self refresh];
+        }];
+    }];
 }
+
+// An open menu holds on to the keyboard, so dialogs must wait until it's really gone. The main
+// queue isn't enough: it also runs while a menu is open. The default run loop mode doesn't.
+- (void)afterMenu:(dispatch_block_t)block {
+    [_menu cancelTracking];
+    [self performSelector:@selector(runBlock:) withObject:[block copy] afterDelay:0.3 inModes:@[ NSDefaultRunLoopMode ]];
+}
+- (void)runBlock:(dispatch_block_t)block { block(); }
 
 - (void)toggleLowPower { [self setPower:@"lowpowermode" to:_lowPower.state == NSControlStateValueOn]; }
 - (void)toggleIntel {
     if (_intel.state != NSControlStateValueOn) { [self setPower:@"gpuswitch" to:2]; return; }
     if (!externalDisplay()) { [self setPower:@"gpuswitch" to:0]; return; }
     NSInteger segment = _source.selectedSegment;
-    [_menu cancelTracking];
-    dispatch_async(dispatch_get_main_queue(), ^{
+    [self afterMenu:^{
         NSAlert *a = [NSAlert new];
         a.messageText = @"Use Intel graphics only?";
         a.informativeText = @"External displays need the AMD GPU and may go dark.";
@@ -467,7 +486,7 @@ static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults;
         if ([a runModal] != NSAlertSecondButtonReturn) return;
         self->_source.selectedSegment = segment;
         [self setPower:@"gpuswitch" to:0];
-    });
+    }];
 }
 
 static NSString *const kRule = @"NOPASSWD: "
@@ -475,19 +494,30 @@ static NSString *const kRule = @"NOPASSWD: "
     @"/usr/bin/pmset -b lowpowermode 0, /usr/bin/pmset -b lowpowermode 1, /usr/bin/pmset -c lowpowermode 0, /usr/bin/pmset -c lowpowermode 1";
 
 // The rule is checked under a name sudo ignores (it contains a dot) before it goes live.
-- (BOOL)installRule {
-    [NSApp activateIgnoringOtherApps:YES];
+// osascript asks for the password, so this app stays responsive and doesn't compete for the keyboard.
+- (void)installRule:(dispatch_block_t)done {
+    if (_asking) return;
     NSString *src = [NSString stringWithFormat:
         @"do shell script \"t=/etc/sudoers.d/wattage.new; /bin/mkdir -p /etc/sudoers.d && "
         @"echo '#%d ALL=(root) %@' > $t && "
         @"/usr/sbin/chown root:wheel $t && /bin/chmod 0440 $t && /usr/sbin/visudo -cf $t && "
         @"/bin/mv -f $t /etc/sudoers.d/wattage || { /bin/rm -f $t; exit 1; }\" "
         @"with prompt \"Wattage needs permission once to change power settings.\" with administrator privileges", getuid(), kRule];
-    NSDictionary *err;
-    if ([[[NSAppleScript alloc] initWithSource:src] executeAndReturnError:&err]) return YES;
-    if ([err[NSAppleScriptErrorNumber] intValue] != -128) // -128 = cancelled
-        [self alert:@"Couldn’t set up power settings" text:err[NSAppleScriptErrorMessage]];
-    return NO;
+    NSTask *t = [NSTask new];
+    NSPipe *err = [NSPipe pipe];
+    t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+    t.arguments = @[ @"-e", src ];
+    t.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+    t.standardError = err;
+    t.terminationHandler = ^(NSTask *task) {
+        NSString *text = [[NSString alloc] initWithData:[err.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_asking = NO;
+            if (task.terminationStatus == 0) done();
+            else if (![text containsString:@"-128"]) [self alert:@"Couldn’t set up power settings" text:text]; // -128 = cancelled
+        });
+    };
+    _asking = [t launchAndReturnError:nil];
 }
 
 #pragma mark Actions
