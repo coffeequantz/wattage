@@ -197,7 +197,7 @@ static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults;
     [_menu addItemWithTitle:@"Never Slow" action:nil keyEquivalent:@""].submenu = _never;
     [_menu addItem:NSMenuItem.separatorItem];
 
-    _login = [self add:@"Open at Login" action:@selector(toggleLogin) to:_menu];
+    if (@available(macOS 13.0, *)) _login = [self add:@"Open at Login" action:@selector(toggleLogin) to:_menu];
     [_menu addItemWithTitle:@"Quit Wattage" action:@selector(terminate:) keyEquivalent:@"q"];
 }
 
@@ -262,7 +262,7 @@ static NSUserDefaults *prefs(void) { return NSUserDefaults.standardUserDefaults;
     _amd.stringValue = [NSString stringWithFormat:@"%.1f W", amd];
     _rest.stringValue = [NSString stringWithFormat:@"%.1f W", MAX(0, total - cpu - amd)];
     _screen.stringValue = activeGraphics();
-    _login.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled;
+    if (@available(macOS 13.0, *)) _login.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled;
 
     NSString *src = [self editing];
     _front.state = [self slowsFront:src];
@@ -534,10 +534,12 @@ static NSString *const kRule = @"NOPASSWD: "
     [prefs() setObject:list forKey:@"neverSlow"];
 }
 - (void)toggleLogin {
-    SMAppService *s = SMAppService.mainAppService;
-    NSError *e;
-    BOOL ok = s.status == SMAppServiceStatusEnabled ? [s unregisterAndReturnError:&e] : [s registerAndReturnError:&e];
-    if (!ok) [self alert:@"Couldn’t change Open at Login" text:e.localizedDescription];
+    if (@available(macOS 13.0, *)) {
+        SMAppService *s = SMAppService.mainAppService;
+        NSError *e;
+        BOOL ok = s.status == SMAppServiceStatusEnabled ? [s unregisterAndReturnError:&e] : [s registerAndReturnError:&e];
+        if (!ok) [self alert:@"Couldn’t change Open at Login" text:e.localizedDescription];
+    }
 }
 - (void)alert:(NSString *)title text:(NSString *)text {
     [NSApp activateIgnoringOtherApps:YES];

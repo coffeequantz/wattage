@@ -4,7 +4,10 @@ A menu bar app that shows how much power your Intel MacBook Pro is drawing, and 
 
 On Macs with two graphics chips, a single app can keep the AMD GPU running all day. Activity Monitor's CPU list won't show it, because the app itself is barely working. On the 16-inch MacBook Pro this was written for, one idle chat app was costing **9 to 13 W**. Quitting it took the Mac from about 33 W to 18 W on battery.
 
-> **Beta.** So far this has only been tested on one Mac: a 16-inch 2019 MacBook Pro (MacBookPro16,1) running macOS 26. Reports from other models are welcome.
+> **Beta.** Reports from other models are welcome. So far it has been tested on:
+>
+> - 16-inch MacBook Pro, 2019 (MacBookPro16,1), macOS 26
+> - 15-inch MacBook Pro, 2016 (MacBookPro13,3), macOS 12
 
 ## What it does
 
@@ -18,7 +21,7 @@ Wattage itself uses almost no power.
 ## Requirements
 
 - An Intel Mac. Graphics switching needs two graphics chips, as in 15- and 16-inch MacBook Pros.
-- macOS 14 or later
+- macOS 12 or later (*Open at Login* needs macOS 13)
 - Xcode or its command line tools (`xcode-select --install`)
 
 It does not work on Apple silicon.

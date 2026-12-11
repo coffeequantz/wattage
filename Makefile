@@ -1,5 +1,5 @@
 APP    := build/Wattage.app
-CFLAGS := -O2 -Wall -Wextra -Wno-unused-parameter -Wno-four-char-constants -Wno-unused-function -mmacosx-version-min=14.0
+CFLAGS := -O2 -Wall -Wextra -Wno-unused-parameter -Wno-four-char-constants -Wno-unused-function -mmacosx-version-min=12.0
 
 .PHONY: all install uninstall clean
 all: build/wattmeter $(APP)

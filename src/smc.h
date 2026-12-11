@@ -51,8 +51,16 @@ static inline bool smc_read(const char *key, double *out) {
     float f;
     switch (i.info.type) {
         case 'flt ': memcpy(&f, p.bytes, 4); *out = f; return true;
-        case 'sp78': *out = (SInt8)p.bytes[0] + p.bytes[1] / 256.0; return true;
         case 'ui8 ': *out = p.bytes[0]; return true;
+    }
+    // Fixed point: spXY (signed) or fpXY, where hex digit Y is the number of fraction bits.
+    UInt8 sign = i.info.type >> 24, frac = i.info.type & 0xff;
+    if ((sign == 's' || sign == 'f') && (i.info.type >> 16 & 0xff) == 'p' && i.info.size == 2) {
+        int bits = frac >= '0' && frac <= '9' ? frac - '0' : frac >= 'a' && frac <= 'f' ? frac - 'a' + 10 : -1;
+        if (bits < 0) return false;
+        UInt16 raw = (UInt16)(p.bytes[0] << 8 | p.bytes[1]);
+        *out = (sign == 's' ? (SInt16)raw : raw) / (double)(1 << bits);
+        return true;
     }
     return false;
 }
